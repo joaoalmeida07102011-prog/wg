@@ -1,6 +1,7 @@
 module.exports=function(app,db,adm){
- const ready=db.query(`create table if not exists visitor_events(id bigserial primary key,session_id text not null,kind text not null,page text,product_id int,cart jsonb,created_at timestamptz default now());create index if not exists visitor_events_time on visitor_events(created_at);create index if not exists visitor_events_session on visitor_events(session_id,created_at);create table if not exists admin_audit(id bigserial primary key,actor text not null,action text not null,resource text not null,created_at timestamptz default now());`);
- const wrap=f=>async(q,r,n)=>{try{await ready;await f(q,r,n)}catch(e){console.error('insights',e.message);r.status(503).json({erro:'Relatórios temporariamente indisponíveis.'})}};
+ const ready=db?db.query(`create table if not exists visitor_events(id bigserial primary key,session_id text not null,kind text not null,page text,product_id int,cart jsonb,created_at timestamptz default now());create index if not exists visitor_events_time on visitor_events(created_at);create index if not exists visitor_events_session on visitor_events(session_id,created_at);create table if not exists admin_audit(id bigserial primary key,actor text not null,action text not null,resource text not null,created_at timestamptz default now());`):Promise.resolve();
+ ready.catch(e=>console.error('insights schema',e.message));
+ const wrap=f=>async(q,r,n)=>{try{if(!db)return r.status(503).json({erro:'Relatórios temporariamente indisponíveis.'});await ready;await f(q,r,n)}catch(e){console.error('insights',e.message);r.status(503).json({erro:'Relatórios temporariamente indisponíveis.'})}};
  let cleanup=0;const rates=new Map();
  app.post('/api/visits',wrap(async(q,r)=>{
   const{session,kind,page,product,cart}=q.body||{};
@@ -12,7 +13,7 @@ module.exports=function(app,db,adm){
   r.sendStatus(204);
  }));
  app.delete('/api/visits/:session',wrap(async(q,r)=>{if(!/^[a-f0-9-]{36}$/i.test(q.params.session))return r.sendStatus(400);await db.query('delete from visitor_events where session_id=$1',[q.params.session]);r.sendStatus(204)}));
- app.use('/api/admin',(q,r,n)=>{r.once('finish',()=>{if(r.statusCode<300&&['POST','PATCH','DELETE'].includes(q.method)&&q.path!='/login')ready.then(()=>db.query('insert into admin_audit(actor,action,resource) values($1,$2,$3)',['administrador principal',q.method,q.originalUrl.split('?')[0]])).catch(e=>console.error('audit',e.message))});n()});
+ app.use('/api/admin',(q,r,n)=>{r.once('finish',()=>{if(db&&r.statusCode<300&&['POST','PATCH','DELETE'].includes(q.method)&&q.path!='/login')ready.then(()=>db.query('insert into admin_audit(actor,action,resource) values($1,$2,$3)',['administrador principal',q.method,q.originalUrl.split('?')[0]])).catch(e=>console.error('audit',e.message))});n()});
  app.get('/api/admin/insights',adm,wrap(async(q,r)=>{
   const days=[1,7,30].includes(+q.query.days)?+q.query.days:7;
   const since=new Date(Date.now()-days*86400000).toISOString(),previous=new Date(Date.now()-days*2*86400000).toISOString();
@@ -33,7 +34,7 @@ module.exports=function(app,db,adm){
   const audit=await rows('select actor,action,resource,created_at from admin_audit order by id desc limit 100');
   r.json({days,traffic,activity,variants,visitors:visitors[0],online:online[0].n,pages,products,low,abandoned,revenue:revenue.map(x=>({...x,day:x.sales_day})),previousRevenue:previousSales[0].revenue,pending,unsold,audit,privacy:'Somente visitantes com consentimento. Dados anônimos por sessão, retidos por 30 dias; sem IP, nome, telefone ou ligação ao cadastro.'});
  }));
- app.get('/api/health',async(q,r)=>{try{await db.query('select 1');r.json({status:'ok',database:'ok'})}catch{r.status(503).json({status:'unavailable'})}});
- const maintenance=setInterval(()=>ready.then(()=>db.query("delete from visitor_events where created_at<now()-interval '30 days'")).then(()=>db.query("delete from admin_audit where created_at<now()-interval '180 days'")).catch(e=>console.error('retention',e.message)),3600000);maintenance.unref();
+ app.get('/api/health',async(q,r)=>{try{if(!db)throw Error('db');await db.query('select 1');r.json({status:'ok',database:'ok'})}catch{r.status(503).json({status:'unavailable'})}});
+ if(db){const maintenance=setInterval(()=>ready.then(()=>db.query("delete from visitor_events where created_at<now()-interval '30 days'")).then(()=>db.query("delete from admin_audit where created_at<now()-interval '180 days'")).catch(e=>console.error('retention',e.message)),3600000);maintenance.unref();}
  return ready;
 };
